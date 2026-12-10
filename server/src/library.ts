@@ -54,6 +54,11 @@ export class JsonStore<T extends { id: string }> {
     return removed;
   }
 
+  /** Resolves once every write issued so far has reached disk. */
+  flush(): Promise<void> {
+    return this.writing;
+  }
+
   protected shouldPersistUpdate(_current: T, _patch: Partial<T>): boolean {
     return true;
   }

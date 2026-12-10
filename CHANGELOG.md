@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Lyrics writing: a wand on the lyrics field writes original lyrics from the song description, sized to the duration, with the model's section tags; undo restores the previous lyrics. Uses the prompt-enhancement LLM; hidden for instrumentals, disabled in the demo.
+- A seed that is not a safe integer (e.g. `1e21`) is rejected with a 400 naming `seed`, instead of failing upstream with a 500.
+- On SIGINT/SIGTERM the server stops accepting connections and finishes pending library and settings writes before it exits.
 
 ## v0.1.2 — 2026-09-26
 

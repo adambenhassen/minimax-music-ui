@@ -8,6 +8,7 @@ import { RenderQueue, UpstreamClient } from './upstream.js';
 import { SettingsStore } from './settings.js';
 import { createApp } from './app.js';
 import { SkillFiles } from './enhance.js';
+import { shutdown } from './shutdown.js';
 
 const config = loadConfig();
 const tracksDir = path.join(config.dataDir, 'tracks');
@@ -33,7 +34,7 @@ const staticDir = config.staticDir ?? (fs.existsSync(defaultStatic) ? defaultSta
 const skill = new SkillFiles(path.join(config.dataDir, 'skill-cache'));
 const app = createApp({ library, templates, settings, upstream, queue, tracksDir, staticDir, skill, demo: config.demo ? {} : null });
 
-app.listen(config.port, () => {
+const server = app.listen(config.port, () => {
   console.log(`minimax-music-ui server on http://localhost:${config.port}`);
   console.log(`  upstream: ${effective.musicApi} [${effective.source.musicApi}]${effective.apiKey ? ` (bearer set [${effective.source.apiKey}])` : ''}`);
   const llm = settings.llm();
@@ -45,6 +46,15 @@ app.listen(config.port, () => {
   if (recovered.resumed) console.log(`  re-queued ${recovered.resumed} pending render(s)`);
 });
 
+let stopping: Promise<void> | null = null;
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(sig, () => process.exit(0));
+  process.on(sig, () => {
+    stopping ??= shutdown(server, [() => library.flush(), () => templates.flush(), () => settings.flush()]).then(
+      () => process.exit(0),
+      (err) => {
+        console.error('shutdown failed:', err);
+        process.exit(1);
+      },
+    );
+  });
 }

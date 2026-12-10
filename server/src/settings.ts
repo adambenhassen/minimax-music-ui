@@ -181,6 +181,11 @@ export class SettingsStore {
     await this.persist();
   }
 
+  /** Resolves once every write issued so far has reached disk. */
+  flush(): Promise<void> {
+    return this.writing;
+  }
+
   private persist(): Promise<void> {
     const snapshot = JSON.stringify(this.stored, null, 2);
     const write = this.writing.then(async () => {
