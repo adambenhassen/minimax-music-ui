@@ -184,6 +184,9 @@ describe('app', () => {
     expect((await writeRequest(app).post('/api/generate').send({})).status).toBe(400);
     expect((await writeRequest(app).post('/api/generate').send({ prompt: 'x', format: 'flac' })).status).toBe(400);
     expect((await writeRequest(app).post('/api/generate').send({ prompt: 'x', seed: 1.5 })).status).toBe(400);
+    const huge = await writeRequest(app).post('/api/generate').send({ prompt: 'x', seed: 1e21 });
+    expect(huge.status).toBe(400);
+    expect(huge.body.error).toMatch(/seed/);
   });
 
   it('records upstream failures on the track', async () => {

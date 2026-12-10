@@ -9,7 +9,7 @@ const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n
 function optInt(v: unknown, name: string): number | null {
   if (v === undefined || v === null || v === '') return null;
   const n = typeof v === 'string' ? Number(v) : v;
-  if (typeof n !== 'number' || !Number.isInteger(n)) throw new ValidationError(`${name} must be an integer`);
+  if (typeof n !== 'number' || !Number.isSafeInteger(n)) throw new ValidationError(`${name} must be a safe integer`);
   return n;
 }
 
@@ -35,6 +35,8 @@ export function normalizeGenerate(body: unknown): GenerateRequest {
   const takesRaw = b.takes === undefined ? 1 : Number(b.takes);
   if (!Number.isFinite(takesRaw)) throw new ValidationError('takes must be a number');
   const takes = clamp(Math.round(takesRaw), 1, 4);
+  // each take after the first gets seed + index, so the last one must stay a safe integer too
+  if (seed !== null && !Number.isSafeInteger(seed + (takes - 1))) throw new ValidationError('seed + takes must be a safe integer');
 
   const title = typeof b.title === 'string' ? b.title.trim().slice(0, 120) : '';
 
