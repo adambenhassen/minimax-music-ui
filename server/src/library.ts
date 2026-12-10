@@ -6,6 +6,8 @@ import type { Track } from './types.js';
 export class JsonStore<T extends { id: string }> {
   private tracks: T[] = [];
   private writing: Promise<void> = Promise.resolve();
+  /** Error of the most recent write, cleared once a later write succeeds. */
+  private failed: { error: unknown } | null = null;
 
   constructor(private readonly file: string) {}
 
@@ -54,9 +56,10 @@ export class JsonStore<T extends { id: string }> {
     return removed;
   }
 
-  /** Resolves once every write issued so far has reached disk. */
-  flush(): Promise<void> {
-    return this.writing;
+  /** Resolves once every write issued so far has finished; rejects if the latest write failed. */
+  async flush(): Promise<void> {
+    await this.writing;
+    if (this.failed) throw this.failed.error;
   }
 
   protected shouldPersistUpdate(_current: T, _patch: Partial<T>): boolean {
@@ -71,9 +74,13 @@ export class JsonStore<T extends { id: string }> {
       await fs.writeFile(tmp, snapshot, 'utf8');
       await fs.rename(tmp, this.file);
     });
-    this.writing = write.catch((err) => {
-      console.error(`failed to persist ${this.file}:`, err);
-    });
+    this.writing = write.then(
+      () => { this.failed = null; },
+      (err) => {
+        this.failed = { error: err };
+        console.error(`failed to persist ${this.file}:`, err);
+      },
+    );
     return this.writing;
   }
 }

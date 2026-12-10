@@ -70,6 +70,8 @@ const llmSource = (env: string | null | undefined, stored: string | null) => (en
 export class SettingsStore {
   private stored: StoredSettings = { musicApi: null, apiKey: null, compat: false, llmApi: null, llmApiKey: null, llmModel: null };
   private writing: Promise<void> = Promise.resolve();
+  /** Error of the most recent write, cleared once a later write succeeds. */
+  private failed: { error: unknown } | null = null;
 
   constructor(private readonly file: string, private readonly env: EnvOverrides) {}
 
@@ -181,9 +183,10 @@ export class SettingsStore {
     await this.persist();
   }
 
-  /** Resolves once every write issued so far has reached disk. */
-  flush(): Promise<void> {
-    return this.writing;
+  /** Resolves once every write issued so far has finished; rejects if the latest write failed. */
+  async flush(): Promise<void> {
+    await this.writing;
+    if (this.failed) throw this.failed.error;
   }
 
   private persist(): Promise<void> {
@@ -194,9 +197,13 @@ export class SettingsStore {
       await fs.writeFile(tmp, snapshot, { encoding: 'utf8', mode: 0o600 });
       await fs.rename(tmp, this.file);
     });
-    this.writing = write.catch((err) => {
-      console.error(`failed to persist ${this.file}:`, err);
-    });
+    this.writing = write.then(
+      () => { this.failed = null; },
+      (err) => {
+        this.failed = { error: err };
+        console.error(`failed to persist ${this.file}:`, err);
+      },
+    );
     return this.writing;
   }
 }

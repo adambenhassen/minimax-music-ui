@@ -55,4 +55,18 @@ describe('shutdown', () => {
     const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
     expect(onDisk.map((t: Track) => t.id)).toEqual(['pending']);
   });
+
+  it('rejects after every flush has settled when one fails', async () => {
+    const server = http.createServer();
+    await listen(server);
+    let slowDone = false;
+    const slow = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      slowDone = true;
+    };
+
+    await expect(shutdown(server, [() => Promise.reject(new Error('disk full')), slow]))
+      .rejects.toThrow('failed to flush pending writes');
+    expect(slowDone).toBe(true);
+  });
 });
