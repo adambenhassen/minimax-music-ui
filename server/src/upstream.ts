@@ -332,7 +332,8 @@ export class UpstreamClient {
  */
 export class RenderQueue {
   private queue: string[] = [];
-  private current: { id: string; ac: AbortController } | null = null;
+  private current: { id: string; ac: AbortController; finished: Promise<void> } | null = null;
+  private closed = false;
 
   constructor(
     private readonly library: Library,
@@ -346,8 +347,20 @@ export class RenderQueue {
   get queued(): number { return this.queue.length; }
 
   enqueue(id: string): void {
+    if (this.closed) return; // stopped: the track stays queued in the library for the next boot
     this.queue.push(id);
     void this.pump();
+  }
+
+  /** Shutdown: start no more renders, drop the in-memory queue, abort the running render, and resolve
+   *  once its final state is written, so no render write can follow a later library flush. */
+  async stop(): Promise<void> {
+    this.closed = true;
+    this.queue = [];
+    const running = this.current;
+    if (!running) return;
+    running.ac.abort();
+    await running.finished;
   }
 
   /** Remove from queue or abort the running render. Returns true if it was ours. */
@@ -363,23 +376,28 @@ export class RenderQueue {
   async recover(): Promise<{ failed: number; resumed: number }> {
     const all = this.library.all();
     const running = all.filter((t) => t.status === 'running');
+    let failed = 0;
     for (const t of running) {
+      if (this.closed) break; // a stop during startup ends the writes here; the rest stay running for the next boot
       await this.library.update(t.id, { status: 'error', stage: 'error', error: 'interrupted by UI server restart', finishedAt: new Date().toISOString() });
+      failed++;
     }
     const queued = all.filter((t) => t.status === 'queued').sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     for (const t of queued) this.enqueue(t.id);
-    return { failed: running.length, resumed: queued.length };
+    return { failed, resumed: queued.length };
   }
 
   private async pump(): Promise<void> {
-    if (this.current) return;
+    if (this.current || this.closed) return;
     const id = this.queue.shift();
     if (!id) return;
     const track = this.library.get(id);
     if (!track) return void this.pump();
 
     const ac = new AbortController();
-    this.current = { id, ac };
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
+    this.current = { id, ac, finished };
     const startedAt = Date.now();
     const est = Math.max(5, track.duration * REALTIME_FACTOR);
     await this.client.ensureProbed();
@@ -448,6 +466,7 @@ export class RenderQueue {
       if (!aborted) this.log(`render ${id} failed: ${(err as Error).message}`);
     } finally {
       this.current = null;
+      finish();
       void this.pump();
     }
   }

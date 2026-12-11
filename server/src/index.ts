@@ -1,3 +1,4 @@
+import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +26,16 @@ const effective = settings.effective();
 
 const upstream = new UpstreamClient(effective.musicApi, effective.apiKey, effective.compat, config.upstreamTimeoutMs);
 const queue = new RenderQueue(library, upstream, tracksDir);
+
+// Installed before recovery writes anything, so a signal during startup drains those writes
+// instead of killing them. The listener is attached later, only if no stop has begun.
+const server = http.createServer();
+const shutdown = installShutdown(
+  server,
+  storeFlushes({ library, templates, settings }),
+  (code) => process.exit(code),
+  () => queue.stop(),
+);
 const recovered = await queue.recover();
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -34,16 +45,17 @@ const staticDir = config.staticDir ?? (fs.existsSync(defaultStatic) ? defaultSta
 const skill = new SkillFiles(path.join(config.dataDir, 'skill-cache'));
 const app = createApp({ library, templates, settings, upstream, queue, tracksDir, staticDir, skill, demo: config.demo ? {} : null });
 
-const server = app.listen(config.port, () => {
-  console.log(`minimax-music-ui server on http://localhost:${config.port}`);
-  console.log(`  upstream: ${effective.musicApi} [${effective.source.musicApi}]${effective.apiKey ? ` (bearer set [${effective.source.apiKey}])` : ''}`);
-  const llm = settings.llm();
-  console.log(`  enhance:  ${llm ? `${llm.model} @ ${llm.url}` : '(no LLM configured)'}`);
-  console.log(`  data:     ${config.dataDir}`);
-  console.log(`  static:   ${staticDir ?? '(none — run web dev server)'}`);
-  if (config.demo) console.log('  DEMO mode: read-only showcase, renders are simulated');
-  if (recovered.failed) console.log(`  marked ${recovered.failed} interrupted render(s) as error`);
-  if (recovered.resumed) console.log(`  re-queued ${recovered.resumed} pending render(s)`);
-});
-
-installShutdown(server, storeFlushes({ library, templates, settings }), (code) => process.exit(code));
+if (!shutdown.stopping()) {
+  server.on('request', app);
+  server.listen(config.port, () => {
+    console.log(`minimax-music-ui server on http://localhost:${config.port}`);
+    console.log(`  upstream: ${effective.musicApi} [${effective.source.musicApi}]${effective.apiKey ? ` (bearer set [${effective.source.apiKey}])` : ''}`);
+    const llm = settings.llm();
+    console.log(`  enhance:  ${llm ? `${llm.model} @ ${llm.url}` : '(no LLM configured)'}`);
+    console.log(`  data:     ${config.dataDir}`);
+    console.log(`  static:   ${staticDir ?? '(none — run web dev server)'}`);
+    if (config.demo) console.log('  DEMO mode: read-only showcase, renders are simulated');
+    if (recovered.failed) console.log(`  marked ${recovered.failed} interrupted render(s) as error`);
+    if (recovered.resumed) console.log(`  re-queued ${recovered.resumed} pending render(s)`);
+  });
+}
