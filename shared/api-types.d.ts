@@ -3,6 +3,8 @@
 
 export type TrackStatus = 'queued' | 'running' | 'done' | 'error';
 
+export type TrackStage = 'queued' | 'rendering' | 'semantic' | 'denoise' | 'done' | 'error';
+
 export interface Track {
   id: string;
   groupId: string;
@@ -16,8 +18,8 @@ export interface Track {
   status: TrackStatus;
   /** 0..1 — real when the upstream streams progress, else estimated from elapsed time */
   progress: number;
-  /** 'queued' | 'rendering' (estimated) | 'semantic' | 'denoise' (real) | 'done' | 'error' */
-  stage: string;
+  /** 'rendering' is estimated from elapsed time; 'semantic' and 'denoise' come from upstream progress */
+  stage: TrackStage;
   /** estimated seconds remaining */
   eta: number | null;
   /** seconds since the render started */
