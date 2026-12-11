@@ -1,10 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import http, { type AddressInfo, type Server } from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Library } from '../src/library.js';
-import { shutdown } from '../src/shutdown.js';
+import { installShutdown, shutdown } from '../src/shutdown.js';
 import type { Track } from '../src/types.js';
 
 const mk = (id: string): Track => ({
@@ -68,5 +68,75 @@ describe('shutdown', () => {
     await expect(shutdown(server, [() => Promise.reject(new Error('disk full')), slow]))
       .rejects.toThrow('failed to flush pending writes');
     expect(slowDone).toBe(true);
+  });
+
+  it('cuts a response that never ends after the grace period, then flushes', async () => {
+    let requestSeen!: () => void;
+    const seen = new Promise<void>((resolve) => { requestSeen = resolve; });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'audio/wav' });
+      res.write('partial');
+      requestSeen();
+    });
+    const port = await listen(server);
+
+    const reply = fetch(`http://127.0.0.1:${port}/`).then((r) => r.text()).catch(() => 'cut');
+    await seen;
+    let flushed = false;
+    await shutdown(server, [async () => { flushed = true; }], 50);
+
+    expect(flushed).toBe(true);
+    expect(server.listening).toBe(false);
+    expect(await reply).toBe('cut');
+  });
+});
+
+describe('installShutdown', () => {
+  const stops: Array<() => void> = [];
+  afterEach(() => {
+    for (const stop of stops.splice(0)) stop();
+    vi.restoreAllMocks();
+  });
+
+  it('exits 0 once every flush has run', async () => {
+    const server = http.createServer();
+    await listen(server);
+    const flushes = [vi.fn(async () => {}), vi.fn(async () => {}), vi.fn(async () => {})];
+    const exit = vi.fn();
+    stops.push(installShutdown(server, flushes, exit));
+
+    process.emit('SIGTERM');
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+    for (const flush of flushes) expect(flush).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits 1 when a flush fails, after every other flush has run', async () => {
+    const server = http.createServer();
+    await listen(server);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const failing = vi.fn(() => Promise.reject(new Error('disk full')));
+    const other = vi.fn(async () => {});
+    const exit = vi.fn();
+    stops.push(installShutdown(server, [failing, other], exit));
+
+    process.emit('SIGINT');
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+    expect(failing).toHaveBeenCalledTimes(1);
+    expect(other).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits 1 at once when a second signal arrives while shutdown waits', async () => {
+    const server = http.createServer();
+    await listen(server);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exit = vi.fn();
+    stops.push(installShutdown(server, [() => new Promise<void>(() => {})], exit));
+
+    process.emit('SIGTERM');
+    expect(exit).not.toHaveBeenCalled();
+    process.emit('SIGTERM');
+    expect(exit).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledWith(1);
   });
 });

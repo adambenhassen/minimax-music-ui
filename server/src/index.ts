@@ -8,7 +8,7 @@ import { RenderQueue, UpstreamClient } from './upstream.js';
 import { SettingsStore } from './settings.js';
 import { createApp } from './app.js';
 import { SkillFiles } from './enhance.js';
-import { shutdown } from './shutdown.js';
+import { installShutdown } from './shutdown.js';
 
 const config = loadConfig();
 const tracksDir = path.join(config.dataDir, 'tracks');
@@ -46,15 +46,4 @@ const server = app.listen(config.port, () => {
   if (recovered.resumed) console.log(`  re-queued ${recovered.resumed} pending render(s)`);
 });
 
-let stopping: Promise<void> | null = null;
-for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(sig, () => {
-    stopping ??= shutdown(server, [() => library.flush(), () => templates.flush(), () => settings.flush()]).then(
-      () => process.exit(0),
-      (err) => {
-        console.error('shutdown failed:', err);
-        process.exit(1);
-      },
-    );
-  });
-}
+installShutdown(server, [() => library.flush(), () => templates.flush(), () => settings.flush()], (code) => process.exit(code));
