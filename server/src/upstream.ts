@@ -42,6 +42,19 @@ async function withProbeTimeout<T>(path: string, probe: (signal: AbortSignal) =>
   }
 }
 
+/** Resolves when `work` settles or `signal` aborts, whichever comes first. Never rejects on abort. */
+function untilAborted(work: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return work;
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    signal.addEventListener('abort', done);
+    work.then(done, done);
+  });
+}
+
 export interface SpeechBody {
   prompt: string;
   lyrics: string;
@@ -104,9 +117,13 @@ export class UpstreamClient {
     this.probed = false;
   }
 
-  /** Probe once (model id + capabilities) unless a health() call already did since configure(). */
-  async ensureProbed(): Promise<void> {
-    if (!this.probed) await this.health().catch(() => undefined);
+  /**
+   * Probe once (model id + capabilities) unless a health() call already did since configure().
+   * Returns early once `signal` aborts; the shared probe keeps running to its own timeout.
+   */
+  async ensureProbed(signal?: AbortSignal): Promise<void> {
+    if (this.probed || signal?.aborted) return;
+    await untilAborted(this.health().then(() => undefined, () => undefined), signal);
   }
 
   /** true iff the last health probe advertised the optional `stream` extension (SSE progress + PCM windows). */
@@ -228,7 +245,7 @@ export class UpstreamClient {
   }
 
   private async post(body: SpeechBody, stream: boolean, signal?: AbortSignal, extra: Record<string, unknown> = {}): Promise<UndiciResponse> {
-    await this.ensureProbed();
+    await this.ensureProbed(signal);
     const payload = {
       model: this.model,
       input: body.lyrics,
@@ -400,7 +417,7 @@ export class RenderQueue {
     this.current = { id, ac, finished };
     const startedAt = Date.now();
     const est = Math.max(5, track.duration * REALTIME_FACTOR);
-    await this.client.ensureProbed();
+    await this.client.ensureProbed(ac.signal);
     const streaming = this.client.canStream;           // real progress whenever the upstream offers it
     const audioWindows = streaming && track.stream;     // early playback is opt-in per track
     await this.library.update(id, { status: 'running', stage: streaming ? 'semantic' : 'rendering', progress: 0, eta: est, elapsed: 0, renderedSeconds: audioWindows ? 0 : null });

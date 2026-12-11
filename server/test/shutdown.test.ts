@@ -305,6 +305,35 @@ describe('shutdown with a render queue', () => {
     expect(onDisk.find((t: Track) => t.id === 'r2')).toMatchObject({ status: 'queued' });
   });
 
+  it('does not wait on a stalled health probe before the render is cancelled, so the store still flushes in time', async () => {
+    const file = await tmpFile('library.json');
+    const lib = new Library(file);
+    await lib.load();
+    await lib.add(mk('r1'));
+    // an upstream whose /v1/models never answers, so the render's probe hangs until its 5 s timeout
+    let probeSeen!: () => void;
+    const probing = new Promise<void>((resolve) => { probeSeen = resolve; });
+    const upstream = http.createServer(() => probeSeen());
+    const upstreamPort = await listen(upstream);
+    const queue = new RenderQueue(lib, new UpstreamClient(`http://127.0.0.1:${upstreamPort}`, null), path.dirname(file), () => {}, 1e9);
+    try {
+      queue.enqueue('r1');
+      await probing;
+
+      const server = http.createServer();
+      await listen(server);
+      const started = Date.now();
+      await shutdown(server, pendingStores({ library: lib, templates: fakeStore(), settings: fakeStore() }), { quiesce: () => queue.stop() });
+
+      expect(Date.now() - started).toBeLessThan(1000);
+      const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
+      expect(onDisk[0]).toMatchObject({ id: 'r1', status: 'error', error: 'cancelled' });
+    } finally {
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
   it('stops startup recovery from writing once a stop has begun', async () => {
     const file = await tmpFile('library.json');
     const lib = new Library(file);
