@@ -3,10 +3,13 @@ import http, { type AddressInfo, type Server } from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Library } from '../src/library.js';
-import { installShutdown, shutdown, storeFlushes } from '../src/shutdown.js';
-import { RenderQueue, type UpstreamClient } from '../src/upstream.js';
-import type { Track } from '../src/types.js';
+import { JsonStore, Library } from '../src/library.js';
+import { installShutdown, pendingStores, shutdown, type Flushable } from '../src/shutdown.js';
+import { RenderQueue, UpstreamClient } from '../src/upstream.js';
+import { SettingsStore } from '../src/settings.js';
+import { SkillFiles } from '../src/enhance.js';
+import { createApp } from '../src/app.js';
+import type { Template, Track } from '../src/types.js';
 
 const mk = (id: string): Track => ({
   id, groupId: 'g', takeIndex: 0, title: id, prompt: 'p', lyrics: '[Instrumental]',
@@ -18,6 +21,10 @@ async function listen(server: Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return (server.address() as AddressInfo).port;
 }
+
+const tmpDir = () => fs.mkdtemp(path.join(os.tmpdir(), 'shutdown-'));
+const store = (flush: () => Promise<void>): Flushable => ({ close: () => {}, flush });
+const fakeStore = () => ({ close: vi.fn(), flush: vi.fn(async () => {}) });
 
 describe('shutdown', () => {
   it('resolves only after the HTTP server has closed and the in-flight request has finished', async () => {
@@ -43,7 +50,7 @@ describe('shutdown', () => {
   });
 
   it('waits for library writes that were pending when shutdown began', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'shutdown-'));
+    const dir = await tmpDir();
     const file = path.join(dir, 'library.json');
     const lib = new Library(file);
     await lib.load();
@@ -51,7 +58,7 @@ describe('shutdown', () => {
     await listen(server);
 
     void lib.add(mk('pending'));
-    await shutdown(server, [() => lib.flush()]);
+    await shutdown(server, [lib]);
 
     const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
     expect(onDisk.map((t: Track) => t.id)).toEqual(['pending']);
@@ -66,7 +73,7 @@ describe('shutdown', () => {
       slowDone = true;
     };
 
-    await expect(shutdown(server, [() => Promise.reject(new Error('disk full')), slow]))
+    await expect(shutdown(server, [store(() => Promise.reject(new Error('disk full'))), store(slow)]))
       .rejects.toThrow('failed to flush pending writes');
     expect(slowDone).toBe(true);
   });
@@ -84,11 +91,51 @@ describe('shutdown', () => {
     const reply = fetch(`http://127.0.0.1:${port}/`).then((r) => r.text()).catch(() => 'cut');
     await seen;
     let flushed = false;
-    await shutdown(server, [async () => { flushed = true; }], { graceMs: 50 });
+    await shutdown(server, [store(async () => { flushed = true; })], { graceMs: 50 });
 
     expect(flushed).toBe(true);
     expect(server.listening).toBe(false);
     expect(await reply).toBe('cut');
+  });
+
+  it('runs quiesce, then closes every store, then flushes', async () => {
+    const order: string[] = [];
+    const server = http.createServer();
+    await listen(server);
+    await shutdown(server, [
+      { close: () => order.push('close:a'), flush: async () => { order.push('flush:a'); } },
+      { close: () => order.push('close:b'), flush: async () => { order.push('flush:b'); } },
+    ], { quiesce: async () => { order.push('quiesce'); } });
+    expect(order).toEqual(['quiesce', 'close:a', 'close:b', 'flush:a', 'flush:b']);
+  });
+
+  it('flushes and resolves when the server never started listening', async () => {
+    const flush = vi.fn(async () => {});
+    await shutdown(http.createServer(), [{ close: vi.fn(), flush }]);
+    expect(flush).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('closed stores', () => {
+  it('refuse writes and leave memory unchanged, so memory never runs ahead of disk', async () => {
+    const lib = new Library(path.join(await tmpDir(), 'library.json'));
+    await lib.load();
+    await lib.add(mk('a'));
+    lib.close();
+
+    await expect(lib.add(mk('b'))).rejects.toThrow('shutting down');
+    await expect(lib.update('a', { status: 'error' })).rejects.toThrow('shutting down');
+    await expect(lib.remove('a')).rejects.toThrow('shutting down');
+    expect(lib.all().map((t) => t.id)).toEqual(['a']);
+    expect(lib.get('a')?.status).toBe('queued');
+  });
+
+  it('settings refuse updates once closed', async () => {
+    const settings = new SettingsStore(path.join(await tmpDir(), 'settings.json'), { musicApi: null, apiKey: null });
+    await settings.load();
+    settings.close();
+    await expect(settings.update({ compat: true })).rejects.toThrow('shutting down');
+    expect(settings.effective().compat).toBe(false);
   });
 });
 
@@ -99,31 +146,34 @@ describe('installShutdown', () => {
     vi.restoreAllMocks();
   });
 
-  it('exits 0 once every flush has run', async () => {
+  it('exits 0 once every store has been flushed', async () => {
     const server = http.createServer();
     await listen(server);
-    const flushes = [vi.fn(async () => {}), vi.fn(async () => {}), vi.fn(async () => {})];
+    const stores = [fakeStore(), fakeStore(), fakeStore()];
     const exit = vi.fn();
-    stops.push(installShutdown(server, flushes, exit).dispose);
+    stops.push(installShutdown(server, stores, exit).dispose);
 
     process.emit('SIGTERM');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-    for (const flush of flushes) expect(flush).toHaveBeenCalledTimes(1);
+    for (const s of stores) {
+      expect(s.close).toHaveBeenCalledTimes(1);
+      expect(s.flush).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('exits 1 when a flush fails, after every other flush has run', async () => {
     const server = http.createServer();
     await listen(server);
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const failing = vi.fn(() => Promise.reject(new Error('disk full')));
-    const other = vi.fn(async () => {});
+    const failing = { close: vi.fn(), flush: vi.fn(() => Promise.reject(new Error('disk full'))) };
+    const other = fakeStore();
     const exit = vi.fn();
     stops.push(installShutdown(server, [failing, other], exit).dispose);
 
     process.emit('SIGINT');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
-    expect(failing).toHaveBeenCalledTimes(1);
-    expect(other).toHaveBeenCalledTimes(1);
+    expect(failing.flush).toHaveBeenCalledTimes(1);
+    expect(other.flush).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledTimes(1);
   });
 
@@ -132,7 +182,7 @@ describe('installShutdown', () => {
     await listen(server);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const exit = vi.fn();
-    stops.push(installShutdown(server, [() => new Promise<void>(() => {})], exit).dispose);
+    stops.push(installShutdown(server, [store(() => new Promise<void>(() => {}))], exit).dispose);
 
     process.emit('SIGTERM');
     expect(exit).not.toHaveBeenCalled();
@@ -140,33 +190,45 @@ describe('installShutdown', () => {
     expect(exit).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledWith(1);
   });
+
+  it('reports stopping once a signal has arrived', async () => {
+    const server = http.createServer();
+    await listen(server);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const sd = installShutdown(server, [store(async () => {})], () => {});
+    try {
+      expect(sd.stopping()).toBe(false);
+      process.emit('SIGTERM');
+      expect(sd.stopping()).toBe(true);
+    } finally {
+      sd.dispose();
+      vi.restoreAllMocks();
+    }
+  });
 });
 
-describe('storeFlushes', () => {
+describe('pendingStores', () => {
   const stops: Array<() => void> = [];
   afterEach(() => {
     for (const stop of stops.splice(0)) stop();
     vi.restoreAllMocks();
   });
 
-  const stores = () => ({
-    library: { flush: vi.fn(async () => {}) },
-    templates: { flush: vi.fn(async () => {}) },
-    settings: { flush: vi.fn(async () => {}) },
-  });
+  const stores = () => ({ library: fakeStore(), templates: fakeStore(), settings: fakeStore() });
 
-  it('flushes library, templates and settings on shutdown and exits 0', async () => {
+  it('closes and flushes library, templates and settings on shutdown and exits 0', async () => {
     const server = http.createServer();
     await listen(server);
     const s = stores();
     const exit = vi.fn();
-    stops.push(installShutdown(server, storeFlushes(s), exit).dispose);
+    stops.push(installShutdown(server, pendingStores(s), exit).dispose);
 
     process.emit('SIGTERM');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-    expect(s.library.flush).toHaveBeenCalledTimes(1);
-    expect(s.templates.flush).toHaveBeenCalledTimes(1);
-    expect(s.settings.flush).toHaveBeenCalledTimes(1);
+    for (const st of [s.library, s.templates, s.settings]) {
+      expect(st.close).toHaveBeenCalledTimes(1);
+      expect(st.flush).toHaveBeenCalledTimes(1);
+    }
   });
 
   it('exits 1 when templates fails to flush, and still flushes the other stores', async () => {
@@ -176,7 +238,7 @@ describe('storeFlushes', () => {
     const s = stores();
     s.templates.flush.mockRejectedValueOnce(new Error('disk full'));
     const exit = vi.fn();
-    stops.push(installShutdown(server, storeFlushes(s), exit).dispose);
+    stops.push(installShutdown(server, pendingStores(s), exit).dispose);
 
     process.emit('SIGTERM');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
@@ -188,16 +250,12 @@ describe('storeFlushes', () => {
 });
 
 describe('shutdown with a render queue', () => {
-  const tmpFile = async (name: string) => path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'render-shutdown-')), name);
+  const tmpFile = async (name: string) => path.join(await tmpDir(), name);
   const fakeClient = (speechToFile: (signal: AbortSignal) => Promise<{ seed: number | null }>) => ({
     ensureProbed: async () => {},
     canStream: false,
     speechToFile: (_body: unknown, _dest: string, signal: AbortSignal) => speechToFile(signal),
   }) as unknown as UpstreamClient;
-  const noStores = () => ({
-    templates: { flush: async () => {} },
-    settings: { flush: async () => {} },
-  });
 
   it('writes a render that finishes during shutdown before any store flushes', async () => {
     const file = await tmpFile('library.json');
@@ -214,10 +272,10 @@ describe('shutdown with a render queue', () => {
     const server = http.createServer();
     await listen(server);
     let statusAtSettingsFlush: string | undefined;
-    await shutdown(server, storeFlushes({
+    await shutdown(server, pendingStores({
       library: lib,
-      templates: noStores().templates,
-      settings: { flush: async () => { statusAtSettingsFlush = lib.get('r1')?.status; } },
+      templates: fakeStore(),
+      settings: { close: () => {}, flush: async () => { statusAtSettingsFlush = lib.get('r1')?.status; } },
     }), { quiesce: () => queue.stop() });
 
     expect(statusAtSettingsFlush).toBe('done');
@@ -240,7 +298,7 @@ describe('shutdown with a render queue', () => {
 
     const server = http.createServer();
     await listen(server);
-    await shutdown(server, storeFlushes({ library: lib, ...noStores() }), { quiesce: () => queue.stop() });
+    await shutdown(server, pendingStores({ library: lib, templates: fakeStore(), settings: fakeStore() }), { quiesce: () => queue.stop() });
 
     const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
     expect(onDisk.find((t: Track) => t.id === 'r1')).toMatchObject({ status: 'error', error: 'cancelled' });
@@ -264,27 +322,65 @@ describe('shutdown with a render queue', () => {
     await queue.recover();
     expect(writes).toBe(1);
   });
-
-  it('flushes and resolves when the server never started listening', async () => {
-    const flushed = vi.fn(async () => {});
-    await shutdown(http.createServer(), [flushed]);
-    expect(flushed).toHaveBeenCalledTimes(1);
-  });
 });
 
-describe('installShutdown state', () => {
-  it('reports stopping once a signal has arrived', async () => {
-    const server = http.createServer();
-    await listen(server);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
-    const sd = installShutdown(server, [async () => {}], () => {});
-    try {
-      expect(sd.stopping()).toBe(false);
-      process.emit('SIGTERM');
-      expect(sd.stopping()).toBe(true);
-    } finally {
-      sd.dispose();
-      vi.restoreAllMocks();
-    }
+describe('shutdown with an in-flight multi-take request', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('refuses the takes that follow a cut request, so none is saved after the flush', async () => {
+    const dir = await tmpDir();
+    const file = path.join(dir, 'library.json');
+    const lib = new Library(file);
+    await lib.load();
+    const templates = new JsonStore<Template>(path.join(dir, 'templates.json'));
+    await templates.load();
+    const settings = new SettingsStore(path.join(dir, 'settings.json'), { musicApi: null, apiKey: null });
+    await settings.load();
+    // a render that never finishes on its own, but honours the abort
+    const queue = new RenderQueue(lib, {
+      ensureProbed: async () => {},
+      canStream: false,
+      speechToFile: (_b: unknown, _d: string, signal: AbortSignal) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+      }),
+    } as unknown as UpstreamClient, path.join(dir, 'tracks'), () => {}, 1e9);
+    const app = createApp({
+      library: lib, templates, settings, queue,
+      upstream: new UpstreamClient('http://127.0.0.1:1', null),
+      tracksDir: path.join(dir, 'tracks'),
+      skill: new SkillFiles(path.join(dir, 'skill-cache'), 'http://127.0.0.1:1'),
+      log: () => {},
+    });
+    const server = http.createServer(app);
+    const port = await listen(server);
+
+    // the first take's write stalls, so the request is still in flight when shutdown begins
+    const realWriteFile = fs.writeFile;
+    let stalled = false;
+    let writeStarted!: () => void;
+    const started = new Promise<void>((resolve) => { writeStarted = resolve; });
+    vi.spyOn(fs, 'writeFile').mockImplementation((async (...args: Parameters<typeof realWriteFile>) => {
+      if (!stalled) {
+        stalled = true;
+        writeStarted();
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+      return realWriteFile(...args);
+    }) as typeof realWriteFile);
+
+    const request = fetch(`http://127.0.0.1:${port}/api/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify({ prompt: 'x', takes: 3 }),
+    }).then((r) => r.status).catch(() => 'cut');
+    await started;
+
+    await shutdown(server, pendingStores({ library: lib, templates, settings }), { graceMs: 50, quiesce: () => queue.stop() });
+
+    expect(await request).toBe('cut');
+    expect(lib.all()).toHaveLength(1);
+    const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
+    expect(onDisk).toHaveLength(1);
+    expect(onDisk[0]).toMatchObject({ takeIndex: 0, status: 'queued' });
   });
 });

@@ -3,24 +3,32 @@ import type { Server } from 'node:http';
 /** How long open responses may hold up shutdown before their connections are cut. */
 const CLOSE_GRACE_MS = 5000;
 
+/** A store with pending writes that must reach disk before the process exits. */
+export interface Flushable {
+  /** Refuse further writes, so a handler that outlives the server cannot write after the flush. */
+  close(): void;
+  /** Resolve once every write already issued has finished. */
+  flush(): Promise<void>;
+}
+
 export interface ShutdownOptions {
   /** How long open responses may hold up shutdown before their connections are cut. */
   graceMs?: number;
   /**
-   * Runs after the server has stopped and before any flush starts, so writes it started (a render
-   * finishing, say) are on the flushes' list and no new write can begin after they start.
+   * Runs after the server has stopped and before any store closes, so writes it started (a render
+   * finishing, say) are issued before the stores refuse new ones.
    */
   quiesce?: () => Promise<void>;
 }
 
 /**
- * Stop accepting connections, let in-flight requests finish (cutting any still open after
- * `graceMs`), run `quiesce`, then wait for the given flushes (pending store writes) to reach disk.
- * Rejects if any flush failed, but only after every flush has settled.
+ * Stop accepting connections and let in-flight requests finish (cutting any still open after
+ * `graceMs`). Then run `quiesce`, close every store so later writes are refused, and wait for the
+ * writes already issued to reach disk. Rejects if any flush failed, but only after every flush has settled.
  */
 export async function shutdown(
   server: Server,
-  flushes: Array<() => Promise<void>>,
+  stores: Flushable[],
   { graceMs = CLOSE_GRACE_MS, quiesce = async () => {} }: ShutdownOptions = {},
 ): Promise<void> {
   if (server.listening) {
@@ -36,19 +44,15 @@ export async function shutdown(
     }
   }
   await quiesce();
-  const results = await Promise.allSettled(flushes.map((flush) => flush()));
+  for (const store of stores) store.close();
+  const results = await Promise.allSettled(stores.map((store) => store.flush()));
   const failures = results.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []));
   if (failures.length) throw new AggregateError(failures, 'failed to flush pending writes');
 }
 
-/** A store with pending writes that must reach disk before the process exits. */
-export interface Flushable {
-  flush(): Promise<void>;
-}
-
-/** The flushes for every store that can hold pending writes. Add a store here so shutdown waits for it. */
-export function storeFlushes(stores: { library: Flushable; templates: Flushable; settings: Flushable }): Array<() => Promise<void>> {
-  return [stores.library, stores.templates, stores.settings].map((store) => () => store.flush());
+/** The stores that can hold pending writes. Add a store here so shutdown closes and waits for it. */
+export function pendingStores(stores: { library: Flushable; templates: Flushable; settings: Flushable }): Flushable[] {
+  return [stores.library, stores.templates, stores.settings];
 }
 
 const SIGNALS = ['SIGINT', 'SIGTERM'] as const;
@@ -67,7 +71,7 @@ export interface InstalledShutdown {
  */
 export function installShutdown(
   server: Server,
-  flushes: Array<() => Promise<void>>,
+  stores: Flushable[],
   exit: (code: number) => void,
   quiesce?: () => Promise<void>,
 ): InstalledShutdown {
@@ -79,7 +83,7 @@ export function installShutdown(
       return;
     }
     shuttingDown = true;
-    shutdown(server, flushes, { quiesce }).then(
+    shutdown(server, stores, { quiesce }).then(
       () => exit(0),
       (err) => {
         console.error('shutdown failed:', err);

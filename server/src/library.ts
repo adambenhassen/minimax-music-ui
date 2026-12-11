@@ -8,8 +8,18 @@ export class JsonStore<T extends { id: string }> {
   private writing: Promise<void> = Promise.resolve();
   /** Error of the most recent write, cleared once a later write succeeds. */
   private failed: { error: unknown } | null = null;
+  private closed = false;
 
   constructor(private readonly file: string) {}
+
+  /** Refuse every later write. Writes already issued are unaffected; `flush()` covers them. */
+  close(): void {
+    this.closed = true;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('shutting down: write refused');
+  }
 
   async load(): Promise<void> {
     try {
@@ -34,12 +44,14 @@ export class JsonStore<T extends { id: string }> {
   }
 
   async add(track: T): Promise<T> {
+    this.assertOpen();
     this.tracks.unshift(track);
     await this.persist();
     return track;
   }
 
   async update(id: string, patch: Partial<T>): Promise<T | undefined> {
+    this.assertOpen();
     const idx = this.tracks.findIndex((t) => t.id === id);
     if (idx === -1) return undefined;
     const current = this.tracks[idx];
@@ -49,6 +61,7 @@ export class JsonStore<T extends { id: string }> {
   }
 
   async remove(id: string): Promise<T | undefined> {
+    this.assertOpen();
     const idx = this.tracks.findIndex((t) => t.id === id);
     if (idx === -1) return undefined;
     const [removed] = this.tracks.splice(idx, 1);

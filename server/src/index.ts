@@ -9,7 +9,7 @@ import { RenderQueue, UpstreamClient } from './upstream.js';
 import { SettingsStore } from './settings.js';
 import { createApp } from './app.js';
 import { SkillFiles } from './enhance.js';
-import { installShutdown, storeFlushes } from './shutdown.js';
+import { installShutdown, pendingStores } from './shutdown.js';
 
 const config = loadConfig();
 const tracksDir = path.join(config.dataDir, 'tracks');
@@ -32,7 +32,7 @@ const queue = new RenderQueue(library, upstream, tracksDir);
 const server = http.createServer();
 const shutdown = installShutdown(
   server,
-  storeFlushes({ library, templates, settings }),
+  pendingStores({ library, templates, settings }),
   (code) => process.exit(code),
   () => queue.stop(),
 );

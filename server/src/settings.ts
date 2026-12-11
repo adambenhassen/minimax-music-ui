@@ -72,6 +72,7 @@ export class SettingsStore {
   private writing: Promise<void> = Promise.resolve();
   /** Error of the most recent write, cleared once a later write succeeds. */
   private failed: { error: unknown } | null = null;
+  private closed = false;
 
   constructor(private readonly file: string, private readonly env: EnvOverrides) {}
 
@@ -141,6 +142,7 @@ export class SettingsStore {
 
   /** Update stored values. `apiKey`/`llm*: ""` clears it; `undefined` leaves it alone. */
   async update(patch: { musicApi?: unknown; apiKey?: unknown; compat?: unknown; llmApi?: unknown; llmApiKey?: unknown; llmModel?: unknown }): Promise<void> {
+    if (this.closed) throw new Error('shutting down: write refused');
     const next = { ...this.stored }; // applied only if every field validates
     if (patch.musicApi !== undefined) {
       if (this.env.musicApi !== null) throw new ValidationError('MUSIC_API is set in the environment and cannot be changed here');
@@ -181,6 +183,11 @@ export class SettingsStore {
     }
     this.stored = next;
     await this.persist();
+  }
+
+  /** Refuse every later write. Writes already issued are unaffected; `flush()` covers them. */
+  close(): void {
+    this.closed = true;
   }
 
   /** Resolves once every write issued so far has finished; rejects if the latest write failed. */
