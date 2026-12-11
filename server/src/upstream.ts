@@ -418,6 +418,12 @@ export class RenderQueue {
     const startedAt = Date.now();
     const est = Math.max(5, track.duration * REALTIME_FACTOR);
     await this.client.ensureProbed(ac.signal);
+    if (ac.signal.aborted && this.closed) {
+      // Shutdown interrupted the probe before this render started: the track stays queued for the next boot.
+      this.current = null;
+      finish();
+      return;
+    }
     const streaming = this.client.canStream;           // real progress whenever the upstream offers it
     const audioWindows = streaming && track.stream;     // early playback is opt-in per track
     await this.library.update(id, { status: 'running', stage: streaming ? 'semantic' : 'rendering', progress: 0, eta: est, elapsed: 0, renderedSeconds: audioWindows ? 0 : null });

@@ -305,7 +305,7 @@ describe('shutdown with a render queue', () => {
     expect(onDisk.find((t: Track) => t.id === 'r2')).toMatchObject({ status: 'queued' });
   });
 
-  it('does not wait on a stalled health probe before the render is cancelled, so the store still flushes in time', async () => {
+  it('leaves a track queued when shutdown interrupts a stalled health probe, and a restart resumes it', async () => {
     const file = await tmpFile('library.json');
     const lib = new Library(file);
     await lib.load();
@@ -327,7 +327,14 @@ describe('shutdown with a render queue', () => {
 
       expect(Date.now() - started).toBeLessThan(1000);
       const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
-      expect(onDisk[0]).toMatchObject({ id: 'r1', status: 'error', error: 'cancelled' });
+      expect(onDisk[0]).toMatchObject({ id: 'r1', status: 'queued' });
+
+      // the next boot re-queues the track and renders it
+      const restarted = new Library(file);
+      await restarted.load();
+      const queue2 = new RenderQueue(restarted, fakeClient(async () => ({ seed: 3 })), path.dirname(file), () => {}, 1e9);
+      expect(await queue2.recover()).toEqual({ failed: 0, resumed: 1 });
+      await vi.waitFor(() => expect(restarted.get('r1')?.status).toBe('done'));
     } finally {
       upstream.closeAllConnections();
       upstream.close();
