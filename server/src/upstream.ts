@@ -427,6 +427,13 @@ export class RenderQueue {
     const streaming = this.client.canStream;           // real progress whenever the upstream offers it
     const audioWindows = streaming && track.stream;     // early playback is opt-in per track
     await this.library.update(id, { status: 'running', stage: streaming ? 'semantic' : 'rendering', progress: 0, eta: est, elapsed: 0, renderedSeconds: audioWindows ? 0 : null });
+    if (ac.signal.aborted && this.closed) {
+      // Shutdown arrived while the running write was pending: the upstream was never called, so the track goes back to queued for the next boot.
+      await this.library.update(id, { status: 'queued', stage: 'queued', progress: 0, eta: null, elapsed: 0, renderedSeconds: null });
+      this.current = null;
+      finish();
+      return;
+    }
 
     const rel = `${id}.${extFor(track.format)}`;
     const dest = path.join(this.tracksDir, rel);

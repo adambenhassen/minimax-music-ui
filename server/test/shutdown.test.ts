@@ -341,6 +341,63 @@ describe('shutdown with a render queue', () => {
     }
   });
 
+  it('restores a track to queued when SIGTERM lands while its running write is pending, and a restart resumes it', async () => {
+    const file = await tmpFile('library.json');
+    const lib = new Library(file);
+    await lib.load();
+    await lib.add(mk('r1'));
+    // hold the `running` write open until shutdown has stopped the queue
+    const realUpdate = lib.update.bind(lib);
+    let runningWriteSeen!: () => void;
+    const runningSeen = new Promise<void>((resolve) => { runningWriteSeen = resolve; });
+    let releaseWrite!: () => void;
+    const held = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    vi.spyOn(lib, 'update').mockImplementation(async (id, patch) => {
+      if (patch.status === 'running') {
+        runningWriteSeen();
+        await held;
+      }
+      return realUpdate(id, patch);
+    });
+    // like fetch, the upstream call rejects at once when its signal is already aborted
+    let upstreamCalls = 0;
+    const queue = new RenderQueue(lib, fakeClient(async (signal) => {
+      upstreamCalls++;
+      if (signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      return { seed: 3 };
+    }), path.dirname(file), () => {}, 1e9);
+
+    const server = http.createServer();
+    await listen(server);
+    const exit = vi.fn();
+    const sd = installShutdown(server, pendingStores({ library: lib, templates: fakeStore(), settings: fakeStore() }), exit, async () => {
+      // the render is aborted while its running write is still pending; only then does the write land
+      const stopped = queue.stop();
+      releaseWrite();
+      await stopped;
+    });
+    try {
+      queue.enqueue('r1');
+      await runningSeen;
+      process.emit('SIGTERM');
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+      expect(upstreamCalls).toBe(0);
+
+      const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
+      expect(onDisk[0]).toMatchObject({ id: 'r1', status: 'queued' });
+
+      // the next boot re-queues the track and renders it
+      const restarted = new Library(file);
+      await restarted.load();
+      const queue2 = new RenderQueue(restarted, fakeClient(async () => ({ seed: 3 })), path.dirname(file), () => {}, 1e9);
+      expect(await queue2.recover()).toEqual({ failed: 0, resumed: 1 });
+      await vi.waitFor(() => expect(restarted.get('r1')?.status).toBe('done'));
+    } finally {
+      sd.dispose();
+      vi.restoreAllMocks();
+    }
+  });
+
   it('stops startup recovery from writing once a stop has begun', async () => {
     const file = await tmpFile('library.json');
     const lib = new Library(file);
