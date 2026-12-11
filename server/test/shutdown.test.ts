@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Library } from '../src/library.js';
-import { installShutdown, shutdown } from '../src/shutdown.js';
+import { installShutdown, shutdown, storeFlushes } from '../src/shutdown.js';
 import type { Track } from '../src/types.js';
 
 const mk = (id: string): Track => ({
@@ -138,5 +138,50 @@ describe('installShutdown', () => {
     process.emit('SIGTERM');
     expect(exit).toHaveBeenCalledTimes(1);
     expect(exit).toHaveBeenCalledWith(1);
+  });
+});
+
+describe('storeFlushes', () => {
+  const stops: Array<() => void> = [];
+  afterEach(() => {
+    for (const stop of stops.splice(0)) stop();
+    vi.restoreAllMocks();
+  });
+
+  const stores = () => ({
+    library: { flush: vi.fn(async () => {}) },
+    templates: { flush: vi.fn(async () => {}) },
+    settings: { flush: vi.fn(async () => {}) },
+  });
+
+  it('flushes library, templates and settings on shutdown and exits 0', async () => {
+    const server = http.createServer();
+    await listen(server);
+    const s = stores();
+    const exit = vi.fn();
+    stops.push(installShutdown(server, storeFlushes(s), exit));
+
+    process.emit('SIGTERM');
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+    expect(s.library.flush).toHaveBeenCalledTimes(1);
+    expect(s.templates.flush).toHaveBeenCalledTimes(1);
+    expect(s.settings.flush).toHaveBeenCalledTimes(1);
+  });
+
+  it('exits 1 when templates fails to flush, and still flushes the other stores', async () => {
+    const server = http.createServer();
+    await listen(server);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const s = stores();
+    s.templates.flush.mockRejectedValueOnce(new Error('disk full'));
+    const exit = vi.fn();
+    stops.push(installShutdown(server, storeFlushes(s), exit));
+
+    process.emit('SIGTERM');
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+    expect(s.library.flush).toHaveBeenCalledTimes(1);
+    expect(s.templates.flush).toHaveBeenCalledTimes(1);
+    expect(s.settings.flush).toHaveBeenCalledTimes(1);
+    expect(exit).toHaveBeenCalledTimes(1);
   });
 });

@@ -28,6 +28,16 @@ export async function shutdown(
   if (failures.length) throw new AggregateError(failures, 'failed to flush pending writes');
 }
 
+/** A store with pending writes that must reach disk before the process exits. */
+export interface Flushable {
+  flush(): Promise<void>;
+}
+
+/** The flushes for every store that can hold pending writes. Add a store here so shutdown waits for it. */
+export function storeFlushes(stores: { library: Flushable; templates: Flushable; settings: Flushable }): Array<() => Promise<void>> {
+  return [stores.library, stores.templates, stores.settings].map((store) => () => store.flush());
+}
+
 const SIGNALS = ['SIGINT', 'SIGTERM'] as const;
 
 /**
