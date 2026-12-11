@@ -7,6 +7,7 @@ COPY package.json package-lock.json ./
 COPY server/package.json server/
 COPY web/package.json web/
 RUN npm ci
+COPY shared shared
 COPY server server
 COPY web web
 RUN npm run build \

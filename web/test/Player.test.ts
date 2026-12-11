@@ -47,7 +47,7 @@ function track(id: string, status: Track['status'], renderedSeconds: number | nu
     format: 'wav',
     status,
     progress: status === 'done' ? 1 : 0.5,
-    stage: status,
+    stage: status === 'running' ? 'rendering' : status,
     eta: null,
     stream: status === 'running',
     renderedSeconds,

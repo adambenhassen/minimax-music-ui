@@ -27,6 +27,13 @@ export interface AppDeps {
   log?: (msg: string) => void;
   /** read-only public demo: showcase library, simulated per-visitor renders, no upstream, no writes */
   demo?: DemoOptions | null;
+  /** DELETEs still running; shutdown waits on them via `drainDeletes` before it closes the library. */
+  pendingDeletes?: Set<Promise<void>>;
+}
+
+/** Wait until every DELETE in flight has finished its unlink and its metadata write. */
+export async function drainDeletes(pending: Set<Promise<void>>): Promise<void> {
+  while (pending.size) await Promise.allSettled([...pending]);
 }
 
 const MIME: Record<string, string> = { wav: 'audio/wav' };
@@ -81,6 +88,7 @@ async function servePartialWav(req: Request, res: Response, abs: string, type: s
 
 export function createApp(deps: AppDeps) {
   const { library, templates, settings, upstream, queue, tracksDir } = deps;
+  const pendingDeletes = deps.pendingDeletes ?? new Set<Promise<void>>();
   const log = deps.log ?? ((m: string) => console.log(`[app] ${m}`));
   const app = express();
   const uiToken = process.env.UI_TOKEN || null;
@@ -189,9 +197,17 @@ export function createApp(deps: AppDeps) {
   app.delete('/api/tracks/:id', async (req, res) => {
     const track = library.get(req.params.id);
     if (!track) return res.status(404).json({ error: 'not found' });
-    if (track.status === 'queued' || track.status === 'running') queue.cancel(track.id);
-    if (track.file) await fs.rm(path.join(tracksDir, track.file), { force: true });
-    await library.remove(track.id);
+    const removal = (async () => {
+      if (track.status === 'queued' || track.status === 'running') queue.cancel(track.id);
+      if (track.file) await fs.rm(path.join(tracksDir, track.file), { force: true });
+      await library.remove(track.id);
+    })();
+    pendingDeletes.add(removal);
+    try {
+      await removal;
+    } finally {
+      pendingDeletes.delete(removal);
+    }
     res.json({ ok: true });
   });
 

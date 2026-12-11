@@ -42,6 +42,19 @@ async function withProbeTimeout<T>(path: string, probe: (signal: AbortSignal) =>
   }
 }
 
+/** Resolves when `work` settles or `signal` aborts, whichever comes first. Never rejects on abort. */
+function untilAborted(work: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return work;
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    signal.addEventListener('abort', done);
+    work.then(done, done);
+  });
+}
+
 export interface SpeechBody {
   prompt: string;
   lyrics: string;
@@ -104,9 +117,13 @@ export class UpstreamClient {
     this.probed = false;
   }
 
-  /** Probe once (model id + capabilities) unless a health() call already did since configure(). */
-  async ensureProbed(): Promise<void> {
-    if (!this.probed) await this.health().catch(() => undefined);
+  /**
+   * Probe once (model id + capabilities) unless a health() call already did since configure().
+   * Returns early once `signal` aborts; the shared probe keeps running to its own timeout.
+   */
+  async ensureProbed(signal?: AbortSignal): Promise<void> {
+    if (this.probed || signal?.aborted) return;
+    await untilAborted(this.health().then(() => undefined, () => undefined), signal);
   }
 
   /** true iff the last health probe advertised the optional `stream` extension (SSE progress + PCM windows). */
@@ -228,7 +245,7 @@ export class UpstreamClient {
   }
 
   private async post(body: SpeechBody, stream: boolean, signal?: AbortSignal, extra: Record<string, unknown> = {}): Promise<UndiciResponse> {
-    await this.ensureProbed();
+    await this.ensureProbed(signal);
     const payload = {
       model: this.model,
       input: body.lyrics,
@@ -332,7 +349,8 @@ export class UpstreamClient {
  */
 export class RenderQueue {
   private queue: string[] = [];
-  private current: { id: string; ac: AbortController } | null = null;
+  private current: { id: string; ac: AbortController; finished: Promise<void> } | null = null;
+  private closed = false;
 
   constructor(
     private readonly library: Library,
@@ -346,8 +364,26 @@ export class RenderQueue {
   get queued(): number { return this.queue.length; }
 
   enqueue(id: string): void {
+    if (this.closed) return; // stopped: the track stays queued in the library for the next boot
     this.queue.push(id);
     void this.pump();
+  }
+
+  /** Shutdown, first step: start no more renders and drop the in-memory queue. A render already running
+   *  is left alone; its track stays queued in the library if it has not reached the upstream yet. */
+  pause(): void {
+    this.closed = true;
+    this.queue = [];
+  }
+
+  /** Shutdown: start no more renders, drop the in-memory queue, abort the running render, and resolve
+   *  once its final state is written, so no render write can follow a later library flush. */
+  async stop(): Promise<void> {
+    this.pause();
+    const running = this.current;
+    if (!running) return;
+    running.ac.abort();
+    await running.finished;
   }
 
   /** Remove from queue or abort the running render. Returns true if it was ours. */
@@ -363,29 +399,47 @@ export class RenderQueue {
   async recover(): Promise<{ failed: number; resumed: number }> {
     const all = this.library.all();
     const running = all.filter((t) => t.status === 'running');
+    let failed = 0;
     for (const t of running) {
+      if (this.closed) break; // a stop during startup ends the writes here; the rest stay running for the next boot
       await this.library.update(t.id, { status: 'error', stage: 'error', error: 'interrupted by UI server restart', finishedAt: new Date().toISOString() });
+      failed++;
     }
     const queued = all.filter((t) => t.status === 'queued').sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     for (const t of queued) this.enqueue(t.id);
-    return { failed: running.length, resumed: queued.length };
+    return { failed, resumed: queued.length };
   }
 
   private async pump(): Promise<void> {
-    if (this.current) return;
+    if (this.current || this.closed) return;
     const id = this.queue.shift();
     if (!id) return;
     const track = this.library.get(id);
     if (!track) return void this.pump();
 
     const ac = new AbortController();
-    this.current = { id, ac };
+    let finish!: () => void;
+    const finished = new Promise<void>((resolve) => { finish = resolve; });
+    this.current = { id, ac, finished };
     const startedAt = Date.now();
     const est = Math.max(5, track.duration * REALTIME_FACTOR);
-    await this.client.ensureProbed();
+    await this.client.ensureProbed(ac.signal);
+    if (this.closed) {
+      // Shutdown interrupted the probe before this render started: the track stays queued for the next boot.
+      this.current = null;
+      finish();
+      return;
+    }
     const streaming = this.client.canStream;           // real progress whenever the upstream offers it
     const audioWindows = streaming && track.stream;     // early playback is opt-in per track
     await this.library.update(id, { status: 'running', stage: streaming ? 'semantic' : 'rendering', progress: 0, eta: est, elapsed: 0, renderedSeconds: audioWindows ? 0 : null });
+    if (this.closed) {
+      // Shutdown arrived while the running write was pending: the upstream was never called, so the track goes back to queued for the next boot.
+      await this.library.update(id, { status: 'queued', stage: 'queued', progress: 0, eta: null, elapsed: 0, renderedSeconds: null });
+      this.current = null;
+      finish();
+      return;
+    }
 
     const rel = `${id}.${extFor(track.format)}`;
     const dest = path.join(this.tracksDir, rel);
@@ -448,6 +502,7 @@ export class RenderQueue {
       if (!aborted) this.log(`render ${id} failed: ${(err as Error).message}`);
     } finally {
       this.current = null;
+      finish();
       void this.pump();
     }
   }

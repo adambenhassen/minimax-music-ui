@@ -6,8 +6,20 @@ import type { Track } from './types.js';
 export class JsonStore<T extends { id: string }> {
   private tracks: T[] = [];
   private writing: Promise<void> = Promise.resolve();
+  /** Error of the most recent write, cleared once a later write succeeds. */
+  private failed: { error: unknown } | null = null;
+  private closed = false;
 
   constructor(private readonly file: string) {}
+
+  /** Refuse every later write. Writes already issued are unaffected; `flush()` covers them. */
+  close(): void {
+    this.closed = true;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error('shutting down: write refused');
+  }
 
   async load(): Promise<void> {
     try {
@@ -32,12 +44,14 @@ export class JsonStore<T extends { id: string }> {
   }
 
   async add(track: T): Promise<T> {
+    this.assertOpen();
     this.tracks.unshift(track);
     await this.persist();
     return track;
   }
 
   async update(id: string, patch: Partial<T>): Promise<T | undefined> {
+    this.assertOpen();
     const idx = this.tracks.findIndex((t) => t.id === id);
     if (idx === -1) return undefined;
     const current = this.tracks[idx];
@@ -47,11 +61,18 @@ export class JsonStore<T extends { id: string }> {
   }
 
   async remove(id: string): Promise<T | undefined> {
+    this.assertOpen();
     const idx = this.tracks.findIndex((t) => t.id === id);
     if (idx === -1) return undefined;
     const [removed] = this.tracks.splice(idx, 1);
     await this.persist();
     return removed;
+  }
+
+  /** Resolves once every write issued so far has finished; rejects if the latest write failed. */
+  async flush(): Promise<void> {
+    await this.writing;
+    if (this.failed) throw this.failed.error;
   }
 
   protected shouldPersistUpdate(_current: T, _patch: Partial<T>): boolean {
@@ -66,9 +87,13 @@ export class JsonStore<T extends { id: string }> {
       await fs.writeFile(tmp, snapshot, 'utf8');
       await fs.rename(tmp, this.file);
     });
-    this.writing = write.catch((err) => {
-      console.error(`failed to persist ${this.file}:`, err);
-    });
+    this.writing = write.then(
+      () => { this.failed = null; },
+      (err) => {
+        this.failed = { error: err };
+        console.error(`failed to persist ${this.file}:`, err);
+      },
+    );
     return this.writing;
   }
 }

@@ -24,6 +24,11 @@ describe('normalizeGenerate', () => {
     expect(() => normalizeGenerate({ prompt: 'x', seed: 1.5 })).toThrow(/seed/);
     expect(normalizeGenerate({ prompt: 'x', seed: '' }).seed).toBeNull();
     expect(normalizeGenerate({ prompt: 'x', seed: '42' }).seed).toBe(42);
+    expect(() => normalizeGenerate({ prompt: 'x', seed: 1e21 })).toThrow('seed must be an integer between -9007199254740991 and 9007199254740991');
+    expect(() => normalizeGenerate({ prompt: 'x', seed: Number.MAX_SAFE_INTEGER + 1 })).toThrow(/seed/);
+    expect(normalizeGenerate({ prompt: 'x', seed: Number.MAX_SAFE_INTEGER, takes: 1 }).seed).toBe(Number.MAX_SAFE_INTEGER);
+    // takes after the first get seed + index, so the last take must stay safe too
+    expect(() => normalizeGenerate({ prompt: 'x', seed: Number.MAX_SAFE_INTEGER, takes: 2 })).toThrow(`seed must be at most ${Number.MAX_SAFE_INTEGER - 1} when takes is 2`);
   });
   it('only wav is accepted (official route)', () => {
     expect(() => normalizeGenerate({ prompt: 'x', format: 'flac' })).toThrow(/format/);

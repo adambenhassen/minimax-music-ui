@@ -1,30 +1,6 @@
-export type TrackStatus = 'queued' | 'running' | 'done' | 'error';
+import type { GenerateRequest, Track } from '../../shared/api-types';
 
-export interface Track {
-  id: string;
-  groupId: string;
-  takeIndex: number;
-  title: string;
-  prompt: string;
-  lyrics: string;
-  duration: number;
-  seed: number | null;
-  format: string;
-  status: TrackStatus;
-  /** 0..1 — estimated while rendering (the API is blocking and reports no progress) */
-  progress: number;
-  stage: string;
-  eta: number | null;
-  elapsed?: number | null;
-  /** opt-in per track: stream audio windows for play-while-rendering (progress is live regardless when the server supports it) */
-  stream: boolean;
-  /** seconds of audio on disk while a streamed render is running; null when the server can't stream */
-  renderedSeconds: number | null;
-  error: string | null;
-  file: string | null;
-  createdAt: string;
-  finishedAt: string | null;
-}
+export type { Template, Track, TrackStatus } from '../../shared/api-types';
 
 export interface Health {
   /** public read-only demo: showcase library, simulated renders */
@@ -42,26 +18,7 @@ export interface Health {
   error?: string;
 }
 
-export interface GenerateInput {
-  title: string;
-  prompt: string;
-  lyrics: string;
-  duration: number;
-  seed: number | null;
-  format: string;
-  takes: number;
-  stream: boolean;
-}
-
-export interface Template {
-  id: string;
-  name: string;
-  prompt: string;
-  lyrics: string;
-  duration: number;
-  format: string;
-  createdAt: string;
-}
+export type GenerateInput = GenerateRequest;
 
 export interface Settings {
   musicApi: string;
