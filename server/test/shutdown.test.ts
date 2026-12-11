@@ -8,7 +8,7 @@ import { installShutdown, pendingStores, shutdown, type Flushable } from '../src
 import { RenderQueue, UpstreamClient } from '../src/upstream.js';
 import { SettingsStore } from '../src/settings.js';
 import { SkillFiles } from '../src/enhance.js';
-import { createApp } from '../src/app.js';
+import { createApp, drainDeletes } from '../src/app.js';
 import type { Template, Track } from '../src/types.js';
 
 const mk = (id: string): Track => ({
@@ -411,5 +411,62 @@ describe('shutdown with an in-flight multi-take request', () => {
     const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
     expect(onDisk).toHaveLength(1);
     expect(onDisk[0]).toMatchObject({ takeIndex: 0, status: 'queued' });
+  });
+});
+
+describe('shutdown with a delete in progress', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('removes the track before the library closes when the grace period cuts a DELETE mid-unlink', async () => {
+    const dir = await tmpDir();
+    const file = path.join(dir, 'library.json');
+    const tracksDir = path.join(dir, 'tracks');
+    await fs.mkdir(tracksDir, { recursive: true });
+    await fs.writeFile(path.join(tracksDir, 'a.wav'), 'audio');
+    const lib = new Library(file);
+    await lib.load();
+    await lib.add({ ...mk('a'), status: 'done', file: 'a.wav' });
+    const templates = new JsonStore<Template>(path.join(dir, 'templates.json'));
+    await templates.load();
+    const settings = new SettingsStore(path.join(dir, 'settings.json'), { musicApi: null, apiKey: null });
+    await settings.load();
+    const pendingDeletes = new Set<Promise<void>>();
+    const app = createApp({
+      library: lib, templates, settings,
+      queue: new RenderQueue(lib, new UpstreamClient('http://127.0.0.1:1', null), tracksDir, () => {}, 1e9),
+      upstream: new UpstreamClient('http://127.0.0.1:1', null),
+      tracksDir,
+      skill: new SkillFiles(path.join(dir, 'skill-cache'), 'http://127.0.0.1:1'),
+      log: () => {},
+      pendingDeletes,
+    });
+    const server = http.createServer(app);
+    const port = await listen(server);
+
+    // the unlink stalls well past the grace period, so the connection is cut while it is still pending
+    const realRm = fs.rm;
+    let unlinkStarted!: () => void;
+    const started = new Promise<void>((resolve) => { unlinkStarted = resolve; });
+    vi.spyOn(fs, 'rm').mockImplementation((async (...args: Parameters<typeof realRm>) => {
+      unlinkStarted();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return realRm(...args);
+    }) as typeof realRm);
+
+    void fetch(`http://127.0.0.1:${port}/api/tracks/a`, {
+      method: 'DELETE',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    }).catch(() => 'cut');
+    await started;
+
+    await shutdown(server, pendingStores({ library: lib, templates, settings }), {
+      graceMs: 50,
+      quiesce: () => drainDeletes(pendingDeletes),
+    });
+
+    expect(lib.all()).toEqual([]);
+    const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
+    expect(onDisk).toEqual([]);
+    await expect(fs.access(path.join(tracksDir, 'a.wav'))).rejects.toThrow();
   });
 });
