@@ -15,6 +15,11 @@ export interface ShutdownOptions {
   /** How long open responses may hold up shutdown before their connections are cut. */
   graceMs?: number;
   /**
+   * Runs first, before the server stops accepting connections, so no new work starts while
+   * in-flight requests drain.
+   */
+  begin?: () => void;
+  /**
    * Runs after the server has stopped and before any store closes, so writes it started (a render
    * finishing, say) are issued before the stores refuse new ones.
    */
@@ -29,8 +34,9 @@ export interface ShutdownOptions {
 export async function shutdown(
   server: Server,
   stores: Flushable[],
-  { graceMs = CLOSE_GRACE_MS, quiesce = async () => {} }: ShutdownOptions = {},
+  { graceMs = CLOSE_GRACE_MS, begin = () => {}, quiesce = async () => {} }: ShutdownOptions = {},
 ): Promise<void> {
+  begin();
   if (server.listening) {
     const closed = new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
@@ -73,7 +79,7 @@ export function installShutdown(
   server: Server,
   stores: Flushable[],
   exit: (code: number) => void,
-  quiesce?: () => Promise<void>,
+  options: Pick<ShutdownOptions, 'begin' | 'quiesce'> = {},
 ): InstalledShutdown {
   let shuttingDown = false;
   const onSignal = (sig: NodeJS.Signals) => {
@@ -83,7 +89,7 @@ export function installShutdown(
       return;
     }
     shuttingDown = true;
-    shutdown(server, stores, { quiesce }).then(
+    shutdown(server, stores, options).then(
       () => exit(0),
       (err) => {
         console.error('shutdown failed:', err);

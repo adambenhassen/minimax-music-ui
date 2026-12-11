@@ -35,9 +35,12 @@ const shutdown = installShutdown(
   server,
   pendingStores({ library, templates, settings }),
   (code) => process.exit(code),
-  async () => {
-    await queue.stop();
-    await drainDeletes(pendingDeletes);
+  {
+    begin: () => queue.pause(),
+    quiesce: async () => {
+      await queue.stop();
+      await drainDeletes(pendingDeletes);
+    },
   },
 );
 const recovered = await queue.recover();

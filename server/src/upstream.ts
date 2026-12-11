@@ -369,11 +369,17 @@ export class RenderQueue {
     void this.pump();
   }
 
+  /** Shutdown, first step: start no more renders and drop the in-memory queue. A render already running
+   *  is left alone; its track stays queued in the library if it has not reached the upstream yet. */
+  pause(): void {
+    this.closed = true;
+    this.queue = [];
+  }
+
   /** Shutdown: start no more renders, drop the in-memory queue, abort the running render, and resolve
    *  once its final state is written, so no render write can follow a later library flush. */
   async stop(): Promise<void> {
-    this.closed = true;
-    this.queue = [];
+    this.pause();
     const running = this.current;
     if (!running) return;
     running.ac.abort();
@@ -418,7 +424,7 @@ export class RenderQueue {
     const startedAt = Date.now();
     const est = Math.max(5, track.duration * REALTIME_FACTOR);
     await this.client.ensureProbed(ac.signal);
-    if (ac.signal.aborted && this.closed) {
+    if (this.closed) {
       // Shutdown interrupted the probe before this render started: the track stays queued for the next boot.
       this.current = null;
       finish();
@@ -427,7 +433,7 @@ export class RenderQueue {
     const streaming = this.client.canStream;           // real progress whenever the upstream offers it
     const audioWindows = streaming && track.stream;     // early playback is opt-in per track
     await this.library.update(id, { status: 'running', stage: streaming ? 'semantic' : 'rendering', progress: 0, eta: est, elapsed: 0, renderedSeconds: audioWindows ? 0 : null });
-    if (ac.signal.aborted && this.closed) {
+    if (this.closed) {
       // Shutdown arrived while the running write was pending: the upstream was never called, so the track goes back to queued for the next boot.
       await this.library.update(id, { status: 'queued', stage: 'queued', progress: 0, eta: null, elapsed: 0, renderedSeconds: null });
       this.current = null;

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import http, { type AddressInfo, type Server } from 'node:http';
+import http, { type AddressInfo, type Server, type ServerResponse } from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -370,11 +370,13 @@ describe('shutdown with a render queue', () => {
     const server = http.createServer();
     await listen(server);
     const exit = vi.fn();
-    const sd = installShutdown(server, pendingStores({ library: lib, templates: fakeStore(), settings: fakeStore() }), exit, async () => {
-      // the render is aborted while its running write is still pending; only then does the write land
-      const stopped = queue.stop();
-      releaseWrite();
-      await stopped;
+    const sd = installShutdown(server, pendingStores({ library: lib, templates: fakeStore(), settings: fakeStore() }), exit, {
+      quiesce: async () => {
+        // the render is aborted while its running write is still pending; only then does the write land
+        const stopped = queue.stop();
+        releaseWrite();
+        await stopped;
+      },
     });
     try {
       queue.enqueue('r1');
@@ -392,6 +394,61 @@ describe('shutdown with a render queue', () => {
       const queue2 = new RenderQueue(restarted, fakeClient(async () => ({ seed: 3 })), path.dirname(file), () => {}, 1e9);
       expect(await queue2.recover()).toEqual({ failed: 0, resumed: 1 });
       await vi.waitFor(() => expect(restarted.get('r1')?.status).toBe('done'));
+    } finally {
+      sd.dispose();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('starts no render queued when SIGTERM arrived, even if the running render finishes during the HTTP drain', async () => {
+    const file = await tmpFile('library.json');
+    const lib = new Library(file);
+    await lib.load();
+    await lib.add(mk('r1'));
+    await lib.add(mk('r2'));
+    // each upstream call is held until the test settles it, and rejects on abort like fetch does
+    const settle: Array<(v: { seed: number | null }) => void> = [];
+    const queue = new RenderQueue(lib, fakeClient((signal) => new Promise((resolve, reject) => {
+      settle.push(resolve);
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+    })), path.dirname(file), () => {}, 1e9);
+    queue.enqueue('r1');
+    queue.enqueue('r2');
+    await vi.waitFor(() => expect(settle).toHaveLength(1));
+
+    // an open response keeps the server draining, the window in which r1 finishes
+    let openResponse!: ServerResponse;
+    let requestSeen!: () => void;
+    const seen = new Promise<void>((resolve) => { requestSeen = resolve; });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'audio/wav' });
+      res.write('partial');
+      openResponse = res;
+      requestSeen();
+    });
+    const port = await listen(server);
+    const reply = fetch(`http://127.0.0.1:${port}/`).then((r) => r.text()).catch(() => 'cut');
+    await seen;
+
+    const exit = vi.fn();
+    const sd = installShutdown(server, pendingStores({ library: lib, templates: fakeStore(), settings: fakeStore() }), exit, {
+      begin: () => queue.pause(),
+      quiesce: () => queue.stop(),
+    });
+    try {
+      process.emit('SIGTERM');
+      settle[0]({ seed: 7 });
+      await vi.waitFor(() => expect(lib.get('r1')?.status).toBe('done'));
+      openResponse.end();
+      // the connection is idle once the response ends; close it so the test does not wait on keep-alive
+      server.closeIdleConnections();
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
+
+      expect(settle).toHaveLength(1);
+      const onDisk = JSON.parse(await fs.readFile(file, 'utf8'));
+      expect(onDisk.find((t: Track) => t.id === 'r1')).toMatchObject({ status: 'done', seed: 7 });
+      expect(onDisk.find((t: Track) => t.id === 'r2')).toMatchObject({ status: 'queued' });
+      expect(await reply).toBe('partial');
     } finally {
       sd.dispose();
       vi.restoreAllMocks();
